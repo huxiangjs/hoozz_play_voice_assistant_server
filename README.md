@@ -1,2 +1,140 @@
-# hoozz_play_voice_assistant_server
-Hoozz Play Voice Assistant Server
+# Hoozz Play Voice Assistant Server (PC side)
+
+English | [简体中文](README_zh.md)
+
+The PC counterpart of the Hoozz Play app's Voice Assistant page. The app
+connects here over an **encrypted TCP link** (AES-128-CBC frame protocol,
+the app's `core/tcp_crypto.dart`), streams 16 kHz mono 16-bit PCM mic
+audio, and can receive audio back for playback from its speaker.
+
+Currently the server **only receives** (and records to WAV). The
+downlink audio path exists in the protocol and the app (the server's
+optional `--echo` uses it for testing). ASR / TTS / text come later.
+
+## Run
+
+```
+pip install -r requirements.txt
+
+python server.py [--config config.json] [--port 8888] [--host 0.0.0.0]
+                 [--save recordings] [--echo]
+```
+
+- `--config JSON` — a JSON file holding the shared 16-character key
+  (`{"key": "..."}`), so the key never appears on the command line.
+  **It must be exactly the same 16 ASCII characters the user enters in
+  the app's Voice Assistant settings** (the key bytes are the character
+  code units). Without a config file the server uses the **all-zero
+  default key** — the app uses the same default when its key field is
+  left empty, so the two sides match out of the box.
+- `--save DIR` — where to write the received audio. The server opens
+  **one WAV file per BEGIN command** (`YYYYmmdd-HHMMSS-host-port.wav`);
+  END keeps the file, DROP deletes it, and a disconnected link
+  finalizes it. Pass `''` to disable. Note: with VAD enabled (F mode
+  only) the app sends speech segments only, so the WAV is a
+  concatenation of utterances (silence is not in it).
+- `--echo` — loop the received audio back to the app (so you hear your
+  voice from the phone/emulator speaker). Useful to verify the whole
+  round trip. Off by default.
+
+## Protocol
+
+All data travels in **encrypted frames** (same as the device's
+`tcp_crypto` layer):
+
+```
+frame = len(2, little endian: plaintext length)
+      + IV(16, random per frame)
+      + AES-128-CBC ciphertext   (plaintext zero-padded to 16 bytes)
+```
+
+Key: the 16 characters of the shared key, as ASCII bytes (AES-128) —
+from the `--config` file, or 16 zero bytes when none is given (the app
+uses the same default when its key field is empty).
+
+Every frame's plaintext is one complete message of exactly **1024
+bytes**, opened by a 4-byte **visible-character header** that needs no
+direction distinction — both sides speak the same message types:
+
+```
+CMD frame:  "CMD\0" (4 bytes, the 3rd char zero-padded)
+          + type (1 byte)
+          + zero padding          -> 1024 bytes
+
+DATA frame: "DATA"  (4 bytes)
+          + type (1 byte)
+          + 1019 payload bytes    -> 1024 bytes
+```
+
+Because the header is readable in the clear, a wrong shared key is
+detectable: the decrypted frame simply does not start with `CMD\0` or
+`DATA` and is dropped (framing never desyncs — the `len` field is not
+encrypted, so both sides stay aligned and just stop understanding each
+other).
+
+**Commands** (CMD frames, direction-agnostic):
+
+| type | name   | meaning                                                            |
+|------|--------|--------------------------------------------------------------------|
+| 0x00 | TEST   | key check — the peer answers with the same TEST (a reply proves the shared key) |
+| 0x01 | BEGIN  | start recording: the app starts sending mic audio; the server opens a fresh WAV file |
+| 0x02 | END    | end the recording (the server keeps the file)                       |
+| 0x03 | DROP   | discard everything sent after the BEGIN: the server stops and **deletes** the file (no END is sent after a DROP) |
+
+**Data** (DATA frames, direction-agnostic):
+
+| type | name | meaning                                          |
+|------|------|--------------------------------------------------|
+| 0x01 | PCM  | 16 kHz mono 16-bit LE PCM (up: mic audio; down: audio for the app to play) |
+| 0x02 | TEXT | UTF-8 text (reserved — not used yet)             |
+
+PCM payloads are at most **1018 bytes** (509 s16le samples — kept even
+so sample boundaries stay aligned across packets); the server
+truncates any odd payload back to whole samples. The app re-chunks the
+mic stream into these payloads; the VAD (F mode + the VAD setting on)
+gates the stream so only speech passes.
+
+**Server behavior** (the recording state machine):
+
+| event                        | action                                  |
+|------------------------------|-----------------------------------------|
+| TEST received                | answer with TEST                         |
+| BEGIN                        | open a fresh WAV (a still-open one is finalized and kept first) |
+| PCM while a WAV is open      | append to the WAV                        |
+| PCM without a BEGIN          | orphan — counted, not saved (protocol violation) |
+| END                          | finalize the WAV and keep it             |
+| DROP                         | finalize the WAV and **delete** it       |
+| connection dropped           | treated as END: the file is kept (a reconnect starts a new BEGIN / file) |
+
+## App side
+
+- Voice Assistant page → gear icon (top right, right of the M/F switch):
+  server host / port / key + the VAD toggle. **Save** verifies the key
+  with a TEST before leaving the page: a passing TEST pops back to the
+  Voice Assistant page; a failure keeps the settings on screen.
+- The app auto-connects while the page is open (retrying every 3 s) and
+  disconnects when the page is left.
+- **M mode** (press & hold): pressing sends BEGIN, the mic streams
+  while the finger is down, and releasing sends END — or **DROP** when
+  the finger is released on the trash icon (which appears below the
+  press point; sliding the finger onto it highlights it).
+- **F mode** (switch on): BEGIN goes out when the link is up (a
+  reconnect starts a new file), the mic streams continuously, and END
+  is sent when the switch is turned off or the page is left (a dropped
+  link also means END on the server side).
+- The VAD toggle applies to F mode only; M mode always sends the raw
+  stream.
+
+## Credits
+
+The server itself is original code (the frame protocol matches the app's
+`core/tcp_crypto.dart`). The VAD that gates the uplink on the app side is
+built from:
+
+- Silero VAD model — Copyright (c) 2020-present Silero Team, MIT
+  (https://github.com/snakers4/silero-vad)
+- Reference implementation ported from the "silero" module of
+  gkonovalov/android-vad — Copyright (c) 2023-2025 Georgiy Konovalov, MIT
+  (https://github.com/gkonovalov/android-vad)
+- ONNX Runtime for Android — Copyright (c) Microsoft Corporation, MIT
+  (https://github.com/microsoft/onnxruntime)
