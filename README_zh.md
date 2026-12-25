@@ -4,7 +4,9 @@
 
 Hoozz Play 应用"语音助手"页面的 PC 端配套程序。应用通过**加密 TCP 链路**（AES-128-CBC 帧协议，即应用端的 `core/tcp_crypto.dart`）连接到这里，上行流式传输**协商采样率**下的单声道 16-bit PCM 麦克风音频（应用端提供 8000–48000 Hz，默认 16000），并能接收下行音频由扬声器播放。
 
-目前服务端**只接收**（并录制为 WAV）。协议和应用端已具备下行音频通路（服务端的可选参数 `--echo` 就是用它做测试的）。ASR / TTS / 文本功能后续再说。
+服务端把收到的音频**录制**为 WAV，可回环测试（`--echo`）；开启
+`--pipecat` 后还能把音频接入 pipecat bot 做实时语音对话（STT / LLM /
+TTS 都在 bot 侧，见下文）。
 
 ## 运行
 
@@ -12,12 +14,42 @@ Hoozz Play 应用"语音助手"页面的 PC 端配套程序。应用通过**加�
 pip install -r requirements.txt
 
 python server.py [--config config.json] [--port 8888] [--host 0.0.0.0]
-                 [--save recordings] [--echo]
+                 [--save recordings] [--echo] [--pipecat [URL]]
 ```
 
 - `--config JSON` — 保存共享 16 字符密钥的 JSON 文件（`{"key": "..."}`），密钥就不会出现在命令行里。**必须与应用"语音助手"设置里填写的 16 个 ASCII 字符完全一致**（密钥字节就是这些字符的编码值）。不指定配置文件时服务端使用**全 0 默认密钥**——应用端密钥留空时用的是同一个默认值，所以两边开箱即配。
 - `--save DIR` — 接收音频的保存目录。服务端**每个 BEGIN 命令新建一个 WAV 文件**（`YYYYmmdd-HHMMSS-host-port.wav`）；END 保留文件，DROP 删除文件，断线按 END 处理。传 `''` 可关闭保存。注意：开启 VAD 时（仅 F 模式）应用只发送语音片段，所以 WAV 是若干段话的拼接（不含静音）。
 - `--echo` — 把收到的音频回传给应用（你会从手机/模拟器扬声器听到自己的声音）。用于验证完整往返链路，默认关闭。
+- `--pipecat [URL]` — 把音频经 RTVI WebSocket 转发给 pipecat bot（默认 `ws://localhost:7860/ws`），并回传播放 bot 的语音：实时语音对话。见下文。
+
+## pipecat agent（`--pipecat`）
+
+开启 `--pipecat` 后，应用的麦克风音频被转发给
+[pipecat](https://github.com/pipecat-ai/pipecat) bot，bot 合成的语音
+以协商采样率的 DATA PCM 回传：
+
+```
+python server.py --pipecat                    # ws://localhost:7860/ws
+python server.py --pipecat ws://host:port/ws  # 自定义 bot 地址
+```
+
+- bot 是**原生 pipecat dev-runner bot**——桥接说的是它的 RTVI
+  WebSocket 线协议（`pipecat eval` 测试框架在 `/ws` 路由上用的同一套），
+  所以 **bot 侧零改动**。
+- **会话映射**：应用 TEST 通过后桥接才连接、链路断开时关闭——每条应用
+  连接对应一个 bot 会话，bot 侧行为（开场白、长期记忆……）跟随页面生命
+  周期，和浏览器客户端一致。
+- **采样率**：上行重采样到 16 kHz（bot 的 STT 侧要求的率）；下行从 bot
+  TTS 的产出率重采样到协商率（应用按协商率播放）。
+- **轮次收尾**：END 时向 bot 注入一小段静音，应用端 VAD 剥掉静音（或 M
+  模式松手）时 bot 的 VAD 也能正常关闭轮次。
+- **打断**：bot 自己的打断策略生效；打断发生时，尚未发送的下行音频直接
+  丢弃。
+- 录音（`--save`）和 `--echo` 与 agent 并行不悖——agent 是旁路。
+- bot 要先于应用运行（桥接会重试几次）；页面开着时重启 bot 需要重新
+  进入页面。
+- bot 的 VAD 对输入音量有要求；设备裸麦克风可能比浏览器（自带增益控制）
+  轻——如果 bot"听不见"你，先查这个。
 
 ## 协议
 

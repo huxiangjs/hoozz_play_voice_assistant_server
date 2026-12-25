@@ -14,9 +14,14 @@ passed the key check (TEST), what data is coming in (one PCM progress
 line per second of a recording), and who disconnected (plus a per-client
 summary when the connection ends).
 
+With --pipecat the received audio is also forwarded to a pipecat bot
+(the app becomes a live voice conversation: STT / LLM / TTS on the bot
+side) and the bot's synthesized speech comes back as DATA PCM at the
+negotiated rate — see pipecat_bridge.py.
+
 Usage:
     python server.py [--config CONFIG_JSON] [--port 8888] [--host 0.0.0.0]
-                     [--save RECORDINGS_DIR] [--echo]
+                     [--save RECORDINGS_DIR] [--echo] [--pipecat [URL]]
 
 Requires:  pip install -r requirements.txt
 """
@@ -33,6 +38,8 @@ import wave
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+import pipecat_bridge
 
 # --- protocol constants (must match the app: lib/pages/voice_assistant.dart) ----
 
@@ -74,6 +81,9 @@ SAMPLE_WIDTH = 2    # 16-bit PCM
 
 KEY_LENGTH = 16     # AES-128 key, in bytes (== key characters)
 DEFAULT_KEY = b"\x00" * KEY_LENGTH
+
+# The pipecat bot's RTVI WebSocket route (--pipecat without a URL).
+DEFAULT_PIPECAT_URL = "ws://localhost:7860/ws"
 
 # Read timeout for the per-client socket: a half-open connection (the
 # peer loses power without sending a FIN) must not pin the client thread
@@ -171,16 +181,28 @@ def data_packet(type_: int, payload: bytes) -> bytes:
 
 class Client(threading.Thread):
     """One connected app: a frame reader with the recording state machine
-    (one WAV file per BEGIN; DROP deletes the file) and an optional audio
-    echo."""
+    (one WAV file per BEGIN; DROP deletes the file), an optional audio
+    echo, and — with --pipecat — an agent bridge that forwards the mic
+    audio to a pipecat bot and the bot's speech back as DATA PCM."""
 
-    def __init__(self, sock, addr, key, save_dir, echo):
+    def __init__(self, sock, addr, key, save_dir, echo, pipecat_url=None):
         super().__init__(daemon=True)
         self.sock = sock
         self.addr = addr
         self.key = key
         self.save_dir = save_dir
         self.echo = echo
+        self.pipecat_url = pipecat_url
+        self.bridge = None      # the PipecatBridge (None without --pipecat)
+        # Guards the socket against concurrent writers: this thread
+        # (TEST replies, echo) and the bridge's writer thread (the
+        # bot's speech) share it.
+        self._send_lock = threading.Lock()
+        # The agent's BEGIN..END window and the rate its audio arrives
+        # at (frozen at BEGIN, like the WAV's: a RATE command that
+        # lands mid-window only affects the next one).
+        self.agent_open = False
+        self.agent_rate = DEFAULT_SAMPLE_RATE
         self.wav = None        # the open wave.Wave_write (or None)
         self.wav_path = None   # its path (so DROP can delete it)
         # The negotiated sample rate: RATE commands update this; it is
@@ -212,6 +234,37 @@ class Client(threading.Thread):
 
     def tag(self) -> str:
         return f"[{self.addr[0]}:{self.addr[1]}]"
+
+    def _start_bridge(self) -> None:
+        """Open the agent session (once, on the first TEST — the key is
+        verified by then). The bridge connects on its own thread; a bot
+        that is down only costs the agent, not the recording."""
+        if self.bridge is not None:
+            return
+        self.bridge = pipecat_bridge.PipecatBridge(
+            self.pipecat_url, self.tag(), self.sample_rate, log,
+            self._send_downlink)
+        self.bridge.start()
+        log(f"{self.tag()} pipecat: agent session starting "
+            f"({self.pipecat_url})")
+
+    def _agent_end(self) -> None:
+        """Close the agent's utterance window (END): the bridge sends a
+        short silence burst so the bot's VAD closes the turn."""
+        if self.bridge is not None and self.agent_open:
+            self.bridge.end_utterance()
+        self.agent_open = False
+
+    def _send_downlink(self, payload: bytes) -> bool:
+        """One DATA PCM packet to the app (the bridge's writer thread);
+        False means the link is gone."""
+        try:
+            with self._send_lock:
+                write_packet(self.sock, self.key,
+                             data_packet(DATA_PCM, payload))
+            return True
+        except (ConnectionError, OSError):
+            return False
 
     def _open_wav(self) -> None:
         if self.save_dir is None:
@@ -279,16 +332,25 @@ class Client(threading.Thread):
             # it (and answering) is the verification event from both sides'
             # view.
             self.test += 1
-            write_packet(self.sock, self.key, cmd_packet(CMD_TEST))
+            with self._send_lock:
+                write_packet(self.sock, self.key, cmd_packet(CMD_TEST))
             log(f"{self.tag()} CMD TEST: key check — answered "
                 f"(shared key confirmed)")
+            if self.pipecat_url is not None:
+                self._start_bridge()
         elif type_ == CMD_BEGIN:
             # One file per BEGIN: a previous recording without an END is
-            # finalized (kept) first.
+            # finalized (kept) first. The agent window follows the same
+            # semantics: a still-open utterance gets its END (silence
+            # burst), then the new window opens.
             self._close_wav("END (implicit)")
             self._open_wav()
+            self._agent_end()
+            self.agent_open = True
+            self.agent_rate = self.sample_rate
         elif type_ == CMD_END:
             self._close_wav("END")
+            self._agent_end()
         elif type_ == CMD_DROP:
             if self.wav is None:
                 # A DROP must follow an open BEGIN: with no recording
@@ -296,6 +358,9 @@ class Client(threading.Thread):
                 log(f"{self.tag()} CMD DROP: no open recording — ignored")
             else:
                 self._close_wav("DROP", delete=True)
+            # The agent window closes too — the audio already streamed
+            # to the bot cannot be taken back (it is real time).
+            self.agent_open = False
         elif type_ == CMD_RATE:
             # Sample-rate negotiation: the 4-byte big-endian Hz value sits
             # right after the type byte (bytes 5-8). Whitelist: only the
@@ -309,6 +374,10 @@ class Client(threading.Thread):
                 (rate,) = struct.unpack(">I", packet[5:9])
                 if rate in SAMPLE_RATES:
                     self.sample_rate = rate
+                    if self.bridge is not None:
+                        # The downlink target follows the negotiation
+                        # (the app plays at the negotiated rate).
+                        self.bridge.set_sample_rate(rate)
                     note = (" (open recording keeps its rate)"
                             if self.wav is not None else "")
                     log(f"{self.tag()} CMD RATE: {rate} Hz — applied to the "
@@ -344,10 +413,16 @@ class Client(threading.Thread):
                 if self.orphan_pcm == len(pcm):
                     log(f"{self.tag()} DATA PCM: {len(pcm)} B without an "
                         f"open recording (orphan) — not saved")
+            if self.agent_open and pcm and self.bridge is not None:
+                # The agent hears the same audio as the recorder: the
+                # in-window PCM at the rate this window opened at.
+                self.bridge.feed_pcm(pcm, self.agent_rate)
             if self.echo and pcm:
                 # Loop the audio back as a DATA PCM packet (the app plays
                 # it from the speaker).
-                write_packet(self.sock, self.key, data_packet(DATA_PCM, pcm))
+                with self._send_lock:
+                    write_packet(self.sock, self.key,
+                                 data_packet(DATA_PCM, pcm))
         elif type_ == DATA_TEXT:
             log(f"{self.tag()} DATA TEXT ({len(payload)} B): "
                 f"{payload.decode('utf-8', 'replace')}")
@@ -382,6 +457,16 @@ class Client(threading.Thread):
         except (ConnectionError, OSError) as e:
             log(f"{self.tag()} client gone: {e}")
         finally:
+            if self.bridge is not None:
+                # End the agent session before the socket goes away (its
+                # writer shares the socket); the bot side saves the
+                # conversation when its session ends. A misbehaving
+                # bridge must never break the recording cleanup below.
+                try:
+                    self.bridge.stop()
+                    self.bridge.join(timeout=1.0)
+                except Exception as e:
+                    log(f"{self.tag()} pipecat bridge shutdown: {e}")
             try:
                 self.sock.close()
             except OSError:
@@ -416,7 +501,17 @@ def main() -> None:
     parser.add_argument("--echo", action="store_true",
                         help="loop the received audio back to the app "
                              "(for testing the app's playback)")
+    parser.add_argument("--pipecat", nargs="?", const=DEFAULT_PIPECAT_URL,
+                        default=None, metavar="URL",
+                        help="forward the audio to a pipecat bot over its "
+                             "RTVI WebSocket and play the bot's speech back "
+                             "(default URL: " + DEFAULT_PIPECAT_URL +
+                             " — a pipecat dev-runner bot's /ws route)")
     args = parser.parse_args()
+
+    if args.pipecat and not pipecat_bridge.AVAILABLE:
+        raise SystemExit("--pipecat needs websocket-client: "
+                         "pip install websocket-client")
 
     # The log lines contain non-ASCII characters (≈, —). Interactive use
     # keeps the console's own encoding; when stdout is redirected (file /
@@ -443,7 +538,8 @@ def main() -> None:
     # KeyboardInterrupt can fire between polls.
     server.settimeout(0.5)
     log(f"listening on {args.host}:{args.port} "
-        f"(echo={args.echo}, save={save_dir})")
+        f"(echo={args.echo}, save={save_dir}, "
+        f"pipecat={args.pipecat or 'off'})")
     try:
         while True:
             try:
@@ -451,7 +547,8 @@ def main() -> None:
             except socket.timeout:
                 continue
             log(f"client connected: {addr[0]}:{addr[1]}")
-            Client(sock, addr, key, save_dir, args.echo).start()
+            Client(sock, addr, key, save_dir, args.echo,
+                   args.pipecat).start()
     except KeyboardInterrupt:
         print("\nshutting down", flush=True)
     finally:

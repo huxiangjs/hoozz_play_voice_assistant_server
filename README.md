@@ -8,9 +8,10 @@ the app's `core/tcp_crypto.dart`), streams mono 16-bit PCM mic audio at
 the **negotiated sample rate** (the app offers 8000–48000 Hz; default
 16000), and can receive audio back for playback from its speaker.
 
-Currently the server **only receives** (and records to WAV). The
-downlink audio path exists in the protocol and the app (the server's
-optional `--echo` uses it for testing). ASR / TTS / text come later.
+The server **records** the received audio to WAV, can loop it back
+(`--echo`), and — with `--pipecat` — forwards it to a pipecat bot for
+a live voice conversation (STT / LLM / TTS all happen bot-side; see
+[Pipecat agent](#pipecat-agent---pipecat)).
 
 ## Run
 
@@ -18,7 +19,7 @@ optional `--echo` uses it for testing). ASR / TTS / text come later.
 pip install -r requirements.txt
 
 python server.py [--config config.json] [--port 8888] [--host 0.0.0.0]
-                 [--save recordings] [--echo]
+                 [--save recordings] [--echo] [--pipecat [URL]]
 ```
 
 - `--config JSON` — a JSON file holding the shared 16-character key
@@ -37,6 +38,45 @@ python server.py [--config config.json] [--port 8888] [--host 0.0.0.0]
 - `--echo` — loop the received audio back to the app (so you hear your
   voice from the phone/emulator speaker). Useful to verify the whole
   round trip. Off by default.
+- `--pipecat [URL]` — forward the audio to a pipecat bot over its RTVI
+  WebSocket (default `ws://localhost:7860/ws`) and play the bot's
+  speech back: a live voice conversation. See
+  [Pipecat agent](#pipecat-agent---pipecat).
+
+## Pipecat agent (`--pipecat`)
+
+With `--pipecat` the app's mic audio is forwarded to a
+[pipecat](https://github.com/pipecat-ai/pipecat) bot and the bot's
+synthesized speech comes back as DATA PCM at the negotiated rate:
+
+```
+python server.py --pipecat                    # ws://localhost:7860/ws
+python server.py --pipecat ws://host:port/ws  # a custom bot URL
+```
+
+- The bot is a **stock pipecat dev-runner bot** — the bridge speaks its
+  RTVI WebSocket wire (the protocol the `pipecat eval` harness uses on
+  the `/ws` route), so **the bot needs no changes**.
+- **Session mapping**: the bridge connects once the app's TEST passes
+  and closes when the link drops — one bot session per app connection,
+  so bot-side behavior (greeting, long-term memory, …) follows the
+  page's lifecycle, like a browser client.
+- **Sample rates**: the uplink is resampled to 16 kHz (what the bot's
+  STT side expects); the downlink is resampled from the bot's TTS rate
+  to the negotiated rate (the app plays at that rate).
+- **Turn end**: END sends a short silence burst to the bot so its VAD
+  closes the turn even when the app's own VAD strips the silence (or M
+  mode ends the press).
+- **Barge-in**: the bot's own interruption handling applies; when it
+  interrupts, buffered downlink audio is dropped.
+- Recording (`--save`) and `--echo` keep working alongside the agent —
+  the agent is a side path.
+- The bot must be up before the app connects (the bridge retries a few
+  times); restarting the bot while the page is open means re-entering
+  the page.
+- The bot's VAD wants reasonably loud input; a raw device mic can be
+  quieter than a browser's gain-controlled one — if the bot seems not
+  to hear you, check that first.
 
 ## Protocol
 
