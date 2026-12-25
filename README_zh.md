@@ -10,6 +10,8 @@ TTS 都在 bot 侧，见下文）。
 
 ## 运行
 
+需要 **Python 3.10 及以上**（实测 3.10.11）。
+
 ```
 pip install -r requirements.txt
 

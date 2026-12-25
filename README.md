@@ -15,6 +15,8 @@ a live voice conversation (STT / LLM / TTS all happen bot-side; see
 
 ## Run
 
+Requires **Python 3.10+** (tested on 3.10.11).
+
 ```
 pip install -r requirements.txt
 
