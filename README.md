@@ -4,8 +4,9 @@ English | [简体中文](README_zh.md)
 
 The PC counterpart of the Hoozz Play app's Voice Assistant page. The app
 connects here over an **encrypted TCP link** (AES-128-CBC frame protocol,
-the app's `core/tcp_crypto.dart`), streams 16 kHz mono 16-bit PCM mic
-audio, and can receive audio back for playback from its speaker.
+the app's `core/tcp_crypto.dart`), streams mono 16-bit PCM mic audio at
+the **negotiated sample rate** (the app offers 8000–48000 Hz; default
+16000), and can receive audio back for playback from its speaker.
 
 Currently the server **only receives** (and records to WAV). The
 downlink audio path exists in the protocol and the app (the server's
@@ -59,6 +60,7 @@ direction distinction — both sides speak the same message types:
 ```
 CMD frame:  "CMD\0" (4 bytes, the 3rd char zero-padded)
           + type (1 byte)
+          + optional payload (RATE only: 4-byte big-endian Hz)
           + zero padding          -> 1024 bytes
 
 DATA frame: "DATA"  (4 bytes)
@@ -80,12 +82,13 @@ other).
 | 0x01 | BEGIN  | start recording: the app starts sending mic audio; the server opens a fresh WAV file |
 | 0x02 | END    | end the recording (the server keeps the file)                       |
 | 0x03 | DROP   | discard everything sent after the BEGIN: the server stops and **deletes** the file (no END is sent after a DROP) |
+| 0x04 | RATE   | sample-rate negotiation — payload: 4-byte big-endian Hz. The app sends it once after the TEST reply succeeds (and again on every reconnect). The server applies it to the **next** recording: an open WAV keeps the rate it was opened with (its header is already written). Only the rates the app offers are accepted (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000); anything else is rejected (the current rate is kept) |
 
 **Data** (DATA frames, direction-agnostic):
 
 | type | name | meaning                                          |
 |------|------|--------------------------------------------------|
-| 0x01 | PCM  | 16 kHz mono 16-bit LE PCM (up: mic audio; down: audio for the app to play) |
+| 0x01 | PCM  | mono 16-bit LE PCM at the negotiated sample rate (up: mic audio; down: audio for the app to play) |
 | 0x02 | TEXT | UTF-8 text (reserved — not used yet)             |
 
 PCM payloads are at most **1018 bytes** (509 s16le samples — kept even
@@ -99,6 +102,7 @@ gates the stream so only speech passes.
 | event                        | action                                  |
 |------------------------------|-----------------------------------------|
 | TEST received                | answer with TEST                         |
+| RATE received                | store the rate for the next recording (an open WAV keeps its own rate); a rate outside the offered list is rejected |
 | BEGIN                        | open a fresh WAV (a still-open one is finalized and kept first) |
 | PCM while a WAV is open      | append to the WAV                        |
 | PCM without a BEGIN          | orphan — counted, not saved (protocol violation) |
@@ -109,9 +113,15 @@ gates the stream so only speech passes.
 ## App side
 
 - Voice Assistant page → gear icon (top right, right of the M/F switch):
-  server host / port / key + the VAD toggle. **Save** verifies the key
+  server host / port / key + the VAD toggle + the sample rate dropdown
+  (8000–48000 Hz, default 16000). **Save** verifies the key
   with a TEST before leaving the page: a passing TEST pops back to the
   Voice Assistant page; a failure keeps the settings on screen.
+- The negotiated rate goes out as **RATE** right after the TEST reply
+  succeeds (and again on every reconnect). Changing the rate in the
+  settings restarts the mic at the new rate and re-sends RATE before the
+  next BEGIN: an open recording is finalized at its original rate, and
+  the new rate applies from the next recording on.
 - The app auto-connects while the page is open (retrying every 3 s) and
   disconnects when the page is left.
 - **M mode** (press & hold): pressing sends BEGIN, the mic streams

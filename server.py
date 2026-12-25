@@ -48,19 +48,27 @@ CMD_BEGIN = 0x01  # start recording (the server opens a fresh file)
 CMD_END = 0x02    # end the recording (the file is kept)
 CMD_DROP = 0x03   # discard the recording (the file is deleted; no END
                   #            is sent after a DROP)
+CMD_RATE = 0x04   # sample-rate negotiation; payload: 4-byte big-endian Hz.
+                  #            Applied to the NEXT recording — an open WAV
+                  #            keeps the rate it was opened with (its header
+                  #            is already written).
 
 # Data types (DATA packets, direction-agnostic):
-DATA_PCM = 0x01   # 16 kHz mono 16-bit LE PCM
+DATA_PCM = 0x01   # mono 16-bit LE PCM at the negotiated sample rate
 DATA_TEXT = 0x02  # UTF-8 text (reserved, unused for now)
 
 # Human-readable type names for the log lines.
 CMD_NAMES = {CMD_TEST: "TEST", CMD_BEGIN: "BEGIN",
-             CMD_END: "END", CMD_DROP: "DROP"}
+             CMD_END: "END", CMD_DROP: "DROP", CMD_RATE: "RATE"}
 DATA_NAMES = {DATA_PCM: "PCM", DATA_TEXT: "TEXT"}
 
 PACKET_SIZE = 1024  # every plaintext packet is exactly this many bytes
 
-SAMPLE_RATE = 16000
+# The sample rates the app offers (and the server accepts). Anything else
+# in a RATE command is rejected (the current rate is kept).
+SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100,
+                48000)
+DEFAULT_SAMPLE_RATE = 16000
 CHANNELS = 1
 SAMPLE_WIDTH = 2    # 16-bit PCM
 
@@ -175,6 +183,19 @@ class Client(threading.Thread):
         self.echo = echo
         self.wav = None        # the open wave.Wave_write (or None)
         self.wav_path = None   # its path (so DROP can delete it)
+        # The negotiated sample rate: RATE commands update this; it is
+        # applied when the NEXT recording opens (an open WAV keeps the rate
+        # it was opened with — its header is already written).
+        self.sample_rate = DEFAULT_SAMPLE_RATE
+        # The rate the open WAV was opened at (None when no recording is
+        # open) — the per-recording "≈ seconds" math must use this, not the
+        # live negotiated rate, so a rate change mid-recording does not
+        # corrupt the numbers of the already-open file.
+        self.wav_rate = None
+        # Saved audio duration accumulated per written chunk (rate-aware:
+        # each chunk is converted at the rate its recording was opened at,
+        # so mixed-rate sessions total correctly).
+        self.audio_seconds = 0.0
         self.begins = 0        # recordings opened (one per BEGIN)
         self.dropped = 0       # recordings deleted by DROP
         self.bytes_in = 0      # PCM bytes written to WAV files
@@ -182,9 +203,11 @@ class Client(threading.Thread):
         self.orphan_pcm = 0    # PCM bytes received outside a recording
         self.bad_packets = 0   # packets with an unrecognizable header
         self.test = 0          # TEST commands answered
-        # DATA packets between progress lines: 32 x 1018 B ≈ 1 s of
-        # audio, so the log gets one "what is coming in" line per second
-        # of a recording (per-packet logging would be ~32 lines/s).
+        # DATA packets between progress lines: 32 x 1018 B ≈ 1 s of audio
+        # at the default 16 kHz, so the log gets one "what is coming in"
+        # line per second of a recording (per-packet logging would be ~32
+        # lines/s). At other rates the cadence scales with the rate
+        # (~0.3 s/line at 48 kHz, ~2 s/line at 8 kHz).
         self._pcm_log_every = 32
 
     def tag(self) -> str:
@@ -205,28 +228,36 @@ class Client(threading.Thread):
         self.wav = wave.open(str(path), "wb")
         self.wav.setnchannels(CHANNELS)
         self.wav.setsampwidth(SAMPLE_WIDTH)
-        self.wav.setframerate(SAMPLE_RATE)
+        self.wav.setframerate(self.sample_rate)
         self.wav_path = path
+        # Freeze this recording's rate: later RATE commands update
+        # self.sample_rate but must not change what this file means.
+        self.wav_rate = self.sample_rate
         self.begins += 1
         self.pcm_packets = 0
-        log(f"{self.tag()} CMD BEGIN: recording to {path.name}")
+        log(f"{self.tag()} CMD BEGIN: recording to {path.name} "
+            f"({self.sample_rate} Hz)")
 
     def _close_wav(self, reason: str, delete: bool = False) -> None:
         if self.wav is None:
             return
         path = self.wav_path
+        # The file's own rate (frozen at open): the size-to-seconds math
+        # must not use a rate negotiated after this recording started.
+        rate = self.wav_rate or self.sample_rate
         try:
             self.wav.close()
         finally:
             self.wav = None
             self.wav_path = None
+            self.wav_rate = None
             # " (94.7 KB, ≈2.96 s)" on the kept/deleted line: the file
             # size minus the 44-byte RIFF header is the audio itself.
             detail = ""
             try:
                 size = path.stat().st_size
                 if size > 44:
-                    secs = (size - 44) / (SAMPLE_RATE * SAMPLE_WIDTH)
+                    secs = (size - 44) / (rate * SAMPLE_WIDTH)
                     detail = f" ({size / 1024:.1f} KB, ≈{secs:.1f} s)"
             except OSError:
                 pass
@@ -240,7 +271,8 @@ class Client(threading.Thread):
             else:
                 log(f"{self.tag()} {reason}: kept {path.name}{detail}")
 
-    def _handle_cmd(self, type_: int) -> None:
+    def _handle_cmd(self, packet: bytes) -> None:
+        type_ = packet[4]
         if type_ == CMD_TEST:
             # The peer's key check: this packet only decodes to a clean
             # "CMD\0"+TEST when the peer uses the same key — so receiving
@@ -264,6 +296,26 @@ class Client(threading.Thread):
                 log(f"{self.tag()} CMD DROP: no open recording — ignored")
             else:
                 self._close_wav("DROP", delete=True)
+        elif type_ == CMD_RATE:
+            # Sample-rate negotiation: the 4-byte big-endian Hz value sits
+            # right after the type byte (bytes 5-8). Whitelist: only the
+            # rates the app offers are accepted; anything else is rejected
+            # (the current rate is kept). The new rate applies to the NEXT
+            # recording — an open WAV keeps the rate it was opened with.
+            if len(packet) < 9:
+                log(f"{self.tag()} CMD RATE: short payload "
+                    f"({len(packet)} B) — ignored")
+            else:
+                (rate,) = struct.unpack(">I", packet[5:9])
+                if rate in SAMPLE_RATES:
+                    self.sample_rate = rate
+                    note = (" (open recording keeps its rate)"
+                            if self.wav is not None else "")
+                    log(f"{self.tag()} CMD RATE: {rate} Hz — applied to the "
+                        f"next recording{note}")
+                else:
+                    log(f"{self.tag()} CMD RATE: {rate} Hz not offered by "
+                        f"the app — rejected (keeping {self.sample_rate} Hz)")
         else:
             log(f"{self.tag()} CMD 0x{type_:02x}: unknown type — ignored")
 
@@ -274,13 +326,17 @@ class Client(threading.Thread):
             pcm = payload[:len(payload) & ~1]
             if self.wav is not None:
                 self.bytes_in += len(pcm)
+                # Convert at the open file's frozen rate (a RATE command
+                # that lands mid-recording only affects the next one).
+                self.audio_seconds += (
+                    len(pcm) / ((self.wav_rate or self.sample_rate)
+                                * SAMPLE_WIDTH))
                 self.wav.writeframes(pcm)
                 self.pcm_packets += 1
                 if self.pcm_packets % self._pcm_log_every == 0:
-                    secs = self.bytes_in / (SAMPLE_RATE * SAMPLE_WIDTH)
                     log(f"{self.tag()} DATA PCM: {self.pcm_packets} packets "
                         f"in, {self.bytes_in} B written "
-                        f"(≈{secs:.1f} s of audio)")
+                        f"(≈{self.audio_seconds:.1f} s of audio)")
             else:
                 # PCM outside a BEGIN..END window: protocol violation —
                 # keep the recording consistent (count it, log once).
@@ -320,7 +376,7 @@ class Client(threading.Thread):
                             f"({len(packet)} B) — key mismatch? dropping")
                     continue
                 if packet[:4] == HDR_CMD:
-                    self._handle_cmd(packet[4])
+                    self._handle_cmd(packet)
                 else:
                     self._handle_data(packet[4], packet[5:])
         except (ConnectionError, OSError) as e:
@@ -333,11 +389,11 @@ class Client(threading.Thread):
             # A dropped connection means END: the file is finalized and
             # kept (a reconnect starts a fresh BEGIN / file).
             self._close_wav("disconnected")
-            secs = self.bytes_in / (SAMPLE_RATE * SAMPLE_WIDTH)
             log(f"{self.tag()} done: {packets} packet(s) in, "
                 f"{self.begins} recording(s), {self.dropped} dropped, "
                 f"{self.test} TEST ack(s), "
-                f"{self.bytes_in} B saved ({secs:.1f} s of audio), "
+                f"{self.bytes_in} B saved ({self.audio_seconds:.1f} s of "
+                f"audio), "
                 f"{self.bad_packets} bad packet(s), "
                 f"{self.orphan_pcm} B orphan PCM")
 
