@@ -211,8 +211,10 @@ class PipecatBridge(threading.Thread):
         # next speech segment of the same turn continues it (append)
         # instead of starting a new one — the STT transcribes each VAD
         # segment separately, so one turn's words arrive as several
-        # user-input messages. Closed by the bot's reply starting or an
-        # interruption (both come after every segment is transcribed).
+        # user-input messages. Closed when the bot's reply is actually
+        # spoken (its first bot-output): the app's VAD can end a short
+        # fragment as its own turn, so bot-llm-started / bot-interrupted
+        # can fire while the user is still mid-thought (2026-12-26).
         self._user_open = False
         self._msg_id = 0
 
@@ -391,20 +393,26 @@ class PipecatBridge(threading.Thread):
                 self._queue_bot_audio(message.get("data") or {})
             elif msg_type == "bot-interrupted":
                 self._drop_buffered("interrupted")
-                # The reply was cut off: its display entry is over,
-                # and the user's new speech opens a fresh one.
+                # The reply was cut off: its display entry is over.
+                # The user's entry stays open: an interruption can
+                # land while the user is mid-thought (the app's VAD
+                # ended a short fragment as its own turn and the bot
+                # was just starting its reply) — their continued
+                # speech must grow the same entry (found 2026-12-26:
+                # closing here split one thought into several lines).
                 self._assistant_open = False
-                self._user_open = False
             elif msg_type == "user-input":
                 self._handle_user_input(message.get("data") or {})
             elif msg_type == "bot-output":
                 self._handle_bot_output(message.get("data") or {})
             elif msg_type == "bot-llm-started":
-                # A new bot reply begins: the user's turn is over (their
-                # display entry closes) and the previous reply's entry
-                # (if any) closes too.
+                # A new bot reply begins: the previous reply's display
+                # entry (if any) closes. The user's entry stays open —
+                # the app's VAD can end a short fragment as its own
+                # turn, so the bot may start a reply while the user is
+                # still mid-thought; the user entry closes when the
+                # reply is actually spoken (first bot-output).
                 self._assistant_open = False
-                self._user_open = False
             elif msg_type == "llm-function-call-in-progress":
                 self._handle_function_call(message.get("data") or {})
             elif msg_type == "error":
@@ -482,7 +490,10 @@ class PipecatBridge(threading.Thread):
         segment separately, so the first segment opens the entry and
         the later ones continue it (append). Interim updates and
         backchannels stay out. The user's words also close the
-        previous reply's display entry."""
+        previous reply's display entry. The entry closes when the
+        bot's reply is actually spoken, not when its LLM starts (the
+        app's VAD can end a short fragment as its own turn, starting
+        one while the user is still mid-thought)."""
         if data.get("input_type") != "transcription" or not data.get("final"):
             return
         self._assistant_open = False
@@ -517,6 +528,12 @@ class PipecatBridge(threading.Thread):
             return
         self._send_app_text(text, bold=False, color_idx=STYLE_ASSISTANT,
                             append=self._assistant_open)
+        # The bot spoke: the user's turn is consumed — their display
+        # entry closes so their next words open a fresh one. This is
+        # the user entry's close signal: not bot-llm-started /
+        # bot-interrupted, which can fire while the user is still
+        # mid-thought (2026-12-26).
+        self._user_open = False
 
     def _handle_function_call(self, data) -> None:
         """Tool-call activity (light gray): a [tool] prefix and the
