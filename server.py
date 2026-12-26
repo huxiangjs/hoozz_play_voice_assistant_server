@@ -16,8 +16,11 @@ summary when the connection ends).
 
 With --pipecat the received audio is also forwarded to a pipecat bot
 (the app becomes a live voice conversation: STT / LLM / TTS on the bot
-side) and the bot's synthesized speech comes back as DATA PCM at the
-negotiated rate — see pipecat_bridge.py.
+side), the bot's synthesized speech comes back as DATA PCM at the
+negotiated rate, and the conversation's text — the user's words, the
+bot's replies, tool-call activity, errors — as DATA TEXT (the user's
+in white, the bot's in cyan + bold, tool/system info in light gray) —
+see pipecat_bridge.py.
 
 Usage:
     python server.py [--config CONFIG_JSON] [--port 8888] [--host 0.0.0.0]
@@ -245,7 +248,7 @@ class Client(threading.Thread):
             return
         self.bridge = pipecat_bridge.PipecatBridge(
             self.pipecat_url, self.tag(), self.sample_rate, log,
-            self._send_downlink)
+            self._send_downlink, self._send_text)
         self.bridge.start()
         log(f"{self.tag()} pipecat: agent session starting "
             f"({self.pipecat_url})")

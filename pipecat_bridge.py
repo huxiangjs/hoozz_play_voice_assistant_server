@@ -6,7 +6,9 @@ Forwards one app client's microphone audio to a pipecat bot over its
 RTVI WebSocket interface — the same wire the `pipecat eval` harness
 speaks to a dev-runner bot on its /ws route — and forwards the bot's
 synthesized speech back as DATA PCM packets at the negotiated sample
-rate. The bot side needs no changes.
+rate, and the conversation's text (what the user said, what the bot
+answered, tool-call activity, errors) as DATA TEXT packets. The bot
+side needs no changes.
 
 Wire protocol (RTVI: every message is JSON text labelled "rtvi-ai"):
 
@@ -14,12 +16,20 @@ Wire protocol (RTVI: every message is JSON text labelled "rtvi-ai"):
                          "d": {"skip_tts": false,
                                "capture_bot_audio": true}}
     ->  client-ready    {"version": ..., "about": ...}
+    ->  client-message  {"t": "eval-configure",
+                         "d": {"function_call_report_level":
+                               {"*": "full"}}}
     <-  bot-ready
     ->  raw-audio       {"base64Audio": ..., "sampleRate": 16000,
                          "numChannels": 1}           (per mic packet)
     <-  eval-bot-audio  {"audio": <base64 PCM>, "sampleRate": <rate>}
     <-  bot-interrupted  (the bot's speech was cut off: buffered,
                            not-yet-sent audio is dropped)
+    <-  user-input       (the user's speech, as a transcription)
+    <-  bot-output       (a sentence of the bot's reply)
+    <-  bot-llm-started  (a new bot reply begins)
+    <-  llm-function-call-in-progress
+    <-  error            (a bot-side failure)
 
 Threads (one set per app client):
 
@@ -35,7 +45,12 @@ Threads (one set per app client):
     downlink               reads the bot's messages; eval-bot-audio is
                            decoded and buffered RAW, tagged with the
                            bot's rate; bot-interrupted clears the
-                           buffer.
+                           buffer. The text messages are forwarded to
+                           the app as DATA TEXT packets: the user's
+                           words in white, the bot's replies in cyan +
+                           bold — one entry per reply, grown sentence
+                           by sentence with continuation frames —
+                           tool names and errors in light gray.
     writer                 drains the buffer into DATA PCM packets on
                            the app's socket, resampling each chunk to
                            the CURRENT negotiated rate at send time;
@@ -80,6 +95,17 @@ END_SILENCE = b"\x00" * int(STT_SAMPLE_RATE * 2 * END_SILENCE_SECS)
 # odd payloads back to whole samples).
 DOWNLINK_PAYLOAD = 1018
 
+# App TEXT message colors (the style byte's bit1-2; bit0 is bold): the
+# user's words in white, the bot's in cyan, tool-call and system info
+# in light gray.
+STYLE_SYSTEM = 0
+STYLE_ASSISTANT = 1
+STYLE_USER = 2
+
+# Largest text of one app TEXT message: the 1024-byte packet minus the
+# 4-byte "DATA" header, the type byte and the style byte.
+TEXT_MAX_BYTES = 1018
+
 # Connect attempts before giving up for this client (the bot may be
 # mid-restart); recording continues either way.
 CONNECT_RETRIES = 3
@@ -112,6 +138,22 @@ def resample(pcm: bytes, in_rate: int, out_rate: int) -> bytes:
     return out.tobytes()
 
 
+def clip_utf8(text: str, max_bytes: int) -> str:
+    """Clip `text` to at most `max_bytes` UTF-8 bytes, on a character
+    boundary, marking a clipped text with an ellipsis."""
+    data = text.encode("utf-8")
+    if len(data) <= max_bytes:
+        return text
+    marker = "…".encode("utf-8")
+    cut = data[: max_bytes - len(marker)]
+    while cut:
+        try:
+            return cut.decode("utf-8") + "…"
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return "…"
+
+
 class PipecatBridge(threading.Thread):
     """One app client's link to the pipecat bot (see the module
     docstring for the wire and the thread layout).
@@ -129,14 +171,18 @@ class PipecatBridge(threading.Thread):
         send_downlink: sends one DATA PCM payload to the app and
             returns False when the link is gone (it owns the socket
             write lock — the TEST reply and the echo share it).
+        send_text: sends one DATA TEXT message (text, bold, color
+            index, append) to the app, same locking and False-on-dead-
+            link contract as send_downlink.
     """
 
-    def __init__(self, url, tag, out_rate, log, send_downlink):
+    def __init__(self, url, tag, out_rate, log, send_downlink, send_text):
         super().__init__(daemon=True, name=f"pipecat-{tag}")
         self._url = url
         self._tag = tag
         self._log = log
         self._send_downlink = send_downlink
+        self._send_text = send_text
         self._out_rate = out_rate
         self._ws = None
         self._stop_evt = threading.Event()
@@ -150,6 +196,15 @@ class PipecatBridge(threading.Thread):
         self._up: queue.Queue = queue.Queue()
         self._buf: deque = deque()  # raw (pcm, rate) bot-audio chunks
         self._buf_cond = threading.Condition()
+        # segment_ids of the bot-output messages already shown: a
+        # segment's progress updates repeat the sentence the first
+        # message of the segment carried.
+        self._seen_bot_segments: set = set()
+        # Whether the current bot reply's display entry is open: its
+        # next sentence continues it (append) instead of starting a
+        # new one. Closed by the user's next turn, a new reply, or an
+        # interruption.
+        self._assistant_open = False
         self._msg_id = 0
 
     # --- app-side API (client thread) ---------------------------------
@@ -243,6 +298,14 @@ class PipecatBridge(threading.Thread):
             self._send("client-ready",
                        {"version": RTVI_VERSION,
                         "about": {"library": "hoozz-voice-assistant-server"}})
+            # The function-call events carry only the call id at the
+            # bot's default report level; raising it to full is what
+            # puts the tool names, arguments and results on the wire
+            # (the eval transport intercepts this and applies it to
+            # the bot's RTVI observer).
+            self._send("client-message",
+                       {"t": "eval-configure",
+                        "d": {"function_call_report_level": {"*": "full"}}})
         except (OSError, ValueError, websocket.WebSocketException) as e:
             # The bot dropped the connection right after accepting (a
             # restart window): treat it like a failed connect. Marking
@@ -288,7 +351,7 @@ class PipecatBridge(threading.Thread):
 
     def _run_downlink(self) -> None:
         """Read the bot's RTVI messages: queue the synthesized audio,
-        act on the interruption."""
+        act on the interruption, forward the conversation's text."""
         while not self._stop_evt.is_set():
             try:
                 raw = self._ws.recv()
@@ -319,6 +382,20 @@ class PipecatBridge(threading.Thread):
                 self._queue_bot_audio(message.get("data") or {})
             elif msg_type == "bot-interrupted":
                 self._drop_buffered("interrupted")
+                # The reply was cut off: its display entry is over.
+                self._assistant_open = False
+            elif msg_type == "user-input":
+                self._handle_user_input(message.get("data") or {})
+            elif msg_type == "bot-output":
+                self._handle_bot_output(message.get("data") or {})
+            elif msg_type == "bot-llm-started":
+                # A new bot reply begins: the previous reply's display
+                # entry (if any) is closed.
+                self._assistant_open = False
+            elif msg_type == "llm-function-call-in-progress":
+                self._handle_function_call(message.get("data") or {})
+            elif msg_type == "error":
+                self._handle_error(message.get("data") or {})
             elif msg_type == "bot-ready":
                 self._log(f"{self._tag} pipecat: bot ready")
             elif msg_type in ("bot-started-speaking",
@@ -364,6 +441,84 @@ class PipecatBridge(threading.Thread):
         if dropped:
             self._log(f"{self._tag} pipecat: {reason} — dropped "
                       f"{dropped} buffered chunk(s)")
+
+    # --- text forwarding (downlink thread) ------------------------------
+
+    def _send_app_text(self, text: str, bold: bool, color_idx: int,
+                       append: bool = False) -> None:
+        """One app TEXT message. A failed send means the app's link is
+        gone — end the session, like the audio path does.
+
+        Any message that is not the bot's reply closes the reply's
+        display entry, so the next sentence starts a new one instead
+        of continuing an entry the app already ended."""
+        text = clip_utf8(text, TEXT_MAX_BYTES)
+        if not text:
+            return
+        if not self._send_text(text, bold=bold, color_idx=color_idx,
+                               append=append):
+            self._log(f"{self._tag} pipecat: app link gone — "
+                      f"text delivery stopped")
+            self._fail()
+            return
+        self._assistant_open = bold and color_idx == STYLE_ASSISTANT
+
+    def _handle_user_input(self, data) -> None:
+        """The user's words (white): the final transcription of their
+        speech. Interim updates and backchannels stay out. The user's
+        turn also closes the previous reply's display entry."""
+        if data.get("input_type") != "transcription" or not data.get("final"):
+            return
+        self._assistant_open = False
+        text = (data.get("text") or "").strip()
+        if text:
+            self._send_app_text(text, bold=False, color_idx=STYLE_USER)
+
+    def _handle_bot_output(self, data) -> None:
+        """The bot's words (cyan + bold): one display entry per reply,
+        grown by continuation frames — the first sentence opens the
+        entry, the next ones continue it.
+
+        A segment's progress updates repeat the sentence its first
+        message carried, and word/token units are pieces of one — the
+        first message of a segment is the display unit, later messages
+        of the same segment stay out. Only spoken text arrives here
+        (queued text whose speech was cut off never reaches the wire),
+        so what the app shows is what the bot actually said."""
+        if data.get("spoken_status") not in ("new", "completed"):
+            return
+        if data.get("output_type") in ("word", "token"):
+            return
+        segment = data.get("segment_id")
+        if segment is not None:
+            if segment in self._seen_bot_segments:
+                return
+            self._seen_bot_segments.add(segment)
+        text = (data.get("text") or "").strip()
+        if not text:
+            return
+        self._send_app_text(text, bold=True, color_idx=STYLE_ASSISTANT,
+                            append=self._assistant_open)
+
+    def _handle_function_call(self, data) -> None:
+        """Tool-call activity (light gray): a [tool] prefix and the
+        tool's name, one line per call. The prefix keeps tool calls
+        identifiable should other system messages be added later; the
+        name alone is all the display needs (no arguments/results).
+        The handshake raises the report level so the name is on the
+        wire (the default exposes only the call id); a call without a
+        name shows nothing."""
+        name = data.get("function_name")
+        if name:
+            self._send_app_text(f"[tool] {name}", bold=False,
+                                color_idx=STYLE_SYSTEM)
+
+    def _handle_error(self, data) -> None:
+        """A bot-side failure (light gray)."""
+        text = (data.get("error") or "").strip()
+        if text:
+            self._send_app_text(f"[error] {text}", bold=False,
+                                color_idx=STYLE_SYSTEM)
 
     def _run_writer(self) -> None:
         """Drain the buffered bot audio into DATA PCM packets; the app

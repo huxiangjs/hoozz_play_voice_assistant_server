@@ -10,7 +10,8 @@ the **negotiated sample rate** (the app offers 8000–48000 Hz; default
 
 The server **records** the received audio to WAV, can loop it back
 (`--echo`), and — with `--pipecat` — forwards it to a pipecat bot for
-a live voice conversation (STT / LLM / TTS all happen bot-side; see
+a live voice conversation (STT / LLM / TTS all happen bot-side) and
+sends the conversation's text back for display (see
 [Pipecat agent](#pipecat-agent---pipecat)).
 
 ## Run
@@ -42,8 +43,9 @@ python server.py [--config config.json] [--port 8888] [--host 0.0.0.0]
   voice from the phone/emulator speaker). Useful to verify the whole
   round trip. Off by default.
 - `--pipecat [URL]` — forward the audio to a pipecat bot over its RTVI
-  WebSocket (default `ws://localhost:7860/ws`) and play the bot's
-  speech back: a live voice conversation. See
+  WebSocket (default `ws://localhost:7860/ws`), play the bot's speech
+  back, and bring the conversation's text to the app's display box: a
+  live voice conversation. See
   [Pipecat agent](#pipecat-agent---pipecat).
 - `--text-test` — send test TEXT messages to the app every few seconds
   (plus a streaming demo: one message delivered as continuation
@@ -76,6 +78,14 @@ python server.py --pipecat ws://host:port/ws  # a custom bot URL
   mode ends the press).
 - **Barge-in**: the bot's own interruption handling applies; when it
   interrupts, buffered downlink audio is dropped.
+- **Text display**: the conversation's text also reaches the app's
+  display box — the user's speech transcription in white, the bot's
+  replies in cyan + bold, tool names and errors in light gray. Each
+  bot reply is one entry that grows sentence by sentence (the app's
+  continuation frames), showing only what was actually spoken — an
+  interrupted reply keeps what it said. The bridge raises the
+  function-call report level via `eval-configure` at handshake (the
+  default exposes only the call id).
 - Recording (`--save`) and `--echo` keep working alongside the agent —
   the agent is a side path.
 - The bot must be up before the app connects (the bridge retries a few
