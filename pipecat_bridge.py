@@ -47,8 +47,8 @@ Threads (one set per app client):
                            bot's rate; bot-interrupted clears the
                            buffer. The text messages are forwarded to
                            the app as DATA TEXT packets: the user's
-                           words in white, the bot's replies in cyan +
-                           bold — one entry per reply, grown sentence
+                           words in white, the bot's replies in cyan —
+                           one entry per reply, grown sentence
                            by sentence with continuation frames —
                            tool names and errors in light gray.
     writer                 drains the buffer into DATA PCM packets on
@@ -461,7 +461,7 @@ class PipecatBridge(threading.Thread):
                       f"text delivery stopped")
             self._fail()
             return
-        self._assistant_open = bold and color_idx == STYLE_ASSISTANT
+        self._assistant_open = color_idx == STYLE_ASSISTANT
 
     def _handle_user_input(self, data) -> None:
         """The user's words (white): the final transcription of their
@@ -475,7 +475,7 @@ class PipecatBridge(threading.Thread):
             self._send_app_text(text, bold=False, color_idx=STYLE_USER)
 
     def _handle_bot_output(self, data) -> None:
-        """The bot's words (cyan + bold): one display entry per reply,
+        """The bot's words (cyan): one display entry per reply,
         grown by continuation frames — the first sentence opens the
         entry, the next ones continue it.
 
@@ -497,7 +497,7 @@ class PipecatBridge(threading.Thread):
         text = (data.get("text") or "").strip()
         if not text:
             return
-        self._send_app_text(text, bold=True, color_idx=STYLE_ASSISTANT,
+        self._send_app_text(text, bold=False, color_idx=STYLE_ASSISTANT,
                             append=self._assistant_open)
 
     def _handle_function_call(self, data) -> None:
