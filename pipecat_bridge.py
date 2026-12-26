@@ -32,18 +32,21 @@ Threads (one set per app client):
                            ends the press), the bot's VAD never sees
                            the trailing silence it needs to close the
                            turn — the burst gives it to it.
-    downlink               reads the bot's messages; eval-bot-audio
-                           is decoded and resampled to the negotiated
-                           rate and buffered; bot-interrupted clears
-                           the buffer.
+    downlink               reads the bot's messages; eval-bot-audio is
+                           decoded and buffered RAW, tagged with the
+                           bot's rate; bot-interrupted clears the
+                           buffer.
     writer                 drains the buffer into DATA PCM packets on
-                           the app's socket; the app's playback
-                           back-pressure paces it naturally.
+                           the app's socket, resampling each chunk to
+                           the CURRENT negotiated rate at send time;
+                           the app's playback back-pressure paces it
+                           naturally.
 
 Sample rates: the uplink is always resampled to 16 kHz; the downlink
 is resampled from whatever rate the bot's TTS produces to the rate the
 app negotiated (the app plays at that rate). A RATE command updates
-the downlink target for the audio that follows.
+the downlink target; the writer resamples at send time, so audio
+already buffered under the old rate is delivered at the new one too.
 """
 
 import base64
@@ -145,7 +148,7 @@ class PipecatBridge(threading.Thread):
         self._failed = threading.Event()
         self._dead_warned = False
         self._up: queue.Queue = queue.Queue()
-        self._buf: deque = deque()
+        self._buf: deque = deque()  # raw (pcm, rate) bot-audio chunks
         self._buf_cond = threading.Condition()
         self._msg_id = 0
 
@@ -169,7 +172,9 @@ class PipecatBridge(threading.Thread):
             self._up.put((END_SILENCE, STT_SAMPLE_RATE))
 
     def set_sample_rate(self, rate: int) -> None:
-        """RATE: the downlink target for the audio that follows."""
+        """RATE: the downlink target for ALL buffered audio — the writer
+        resamples at send time, so audio queued under the old rate is
+        delivered at the new one too."""
         self._out_rate = rate
 
     def stop(self) -> None:
@@ -340,9 +345,15 @@ class PipecatBridge(threading.Thread):
             return
         if len(pcm) & 1:  # keep whole samples
             pcm = pcm[:-1]
-        pcm = resample(pcm, rate, self._out_rate)
+        # Buffer the RAW bot audio, tagged with its rate; the writer
+        # resamples at SEND time with the current negotiated rate, so a
+        # RATE command applies to already-buffered audio too. Resampling
+        # here instead would strand stale-rate bytes in the buffer: they
+        # would reach the app after it re-inits its player at the new
+        # rate and play on a wrong-rate track (the garble burst on a
+        # mid-utterance rate switch, found 2026-12-26).
         with self._buf_cond:
-            self._buf.append(pcm)
+            self._buf.append((pcm, rate))
             self._buf_cond.notify()
 
     def _drop_buffered(self, reason: str) -> None:
@@ -357,8 +368,14 @@ class PipecatBridge(threading.Thread):
     def _run_writer(self) -> None:
         """Drain the buffered bot audio into DATA PCM packets; the app
         plays it (its buffer back-pressures the write, which paces the
-        stream)."""
+        stream). Chunks are resampled HERE, at send time, with the
+        negotiated rate sampled once per batch: a RATE command that
+        lands between batches applies from the next one (batches drain
+        in milliseconds, so the stale-rate window is tiny), and the
+        carry tail — at the old rate — is dropped on a change so no
+        stale bytes mix into a new-rate packet."""
         carry = bytearray()
+        out_rate = self._out_rate
         while True:
             with self._buf_cond:
                 while (not self._buf and not self._stop_evt.is_set()
@@ -372,8 +389,11 @@ class PipecatBridge(threading.Thread):
                     return
                 chunks = list(self._buf)
                 self._buf.clear()
-            for pcm in chunks:
-                carry += pcm
+            if self._out_rate != out_rate:
+                out_rate = self._out_rate
+                carry = bytearray()
+            for pcm, rate in chunks:
+                carry += resample(pcm, rate, out_rate)
                 while len(carry) >= DOWNLINK_PAYLOAD:
                     if self._stop_evt.is_set() or self._failed.is_set():
                         return
