@@ -62,7 +62,7 @@ CMD_RATE = 0x04   # sample-rate negotiation; payload: 4-byte big-endian Hz.
 
 # Data types (DATA packets, direction-agnostic):
 DATA_PCM = 0x01   # mono 16-bit LE PCM at the negotiated sample rate
-DATA_TEXT = 0x02  # UTF-8 text (reserved, unused for now)
+DATA_TEXT = 0x02  # UTF-8 text (server → app display box)
 
 # Human-readable type names for the log lines.
 CMD_NAMES = {CMD_TEST: "TEST", CMD_BEGIN: "BEGIN",
@@ -185,7 +185,8 @@ class Client(threading.Thread):
     echo, and — with --pipecat — an agent bridge that forwards the mic
     audio to a pipecat bot and the bot's speech back as DATA PCM."""
 
-    def __init__(self, sock, addr, key, save_dir, echo, pipecat_url=None):
+    def __init__(self, sock, addr, key, save_dir, echo, pipecat_url=None,
+                 text_test=False):
         super().__init__(daemon=True)
         self.sock = sock
         self.addr = addr
@@ -193,6 +194,7 @@ class Client(threading.Thread):
         self.save_dir = save_dir
         self.echo = echo
         self.pipecat_url = pipecat_url
+        self.text_test = text_test
         self.bridge = None      # the PipecatBridge (None without --pipecat)
         # Guards the socket against concurrent writers: this thread
         # (TEST replies, echo) and the bridge's writer thread (the
@@ -262,6 +264,24 @@ class Client(threading.Thread):
             with self._send_lock:
                 write_packet(self.sock, self.key,
                              data_packet(DATA_PCM, payload))
+            return True
+        except (ConnectionError, OSError):
+            return False
+
+    def _send_text(self, text: str, bold: bool = False,
+                   color_idx: int = 0, append: bool = False) -> bool:
+        """One DATA TEXT packet to the app. Style byte: bit0=bold,
+        bit1-2=colorIdx (0=gray, 1=cyan, 2=white), bit3=append
+        (continue the previous message — streaming; the app then keeps
+        the style of the message's FIRST frame). Returns False on
+        connection error."""
+        style = ((color_idx & 3) << 1 | (1 if bold else 0)
+                 | (8 if append else 0))
+        payload = bytes([style]) + text.encode("utf-8")
+        try:
+            with self._send_lock:
+                write_packet(self.sock, self.key,
+                             data_packet(DATA_TEXT, payload))
             return True
         except (ConnectionError, OSError):
             return False
@@ -433,6 +453,39 @@ class Client(threading.Thread):
     def run(self) -> None:
         self.sock.settimeout(SOCK_TIMEOUT)
         packets = 0
+        # --text-test: send test TEXT messages every 3s (verifies the
+        # app's text display end-to-end without needing a pipecat bot).
+        text_stop = threading.Event()
+        if self.text_test:
+            def _text_loop():
+                msgs = [
+                    ("[TEST] bold gray text", True, 0),
+                    ("[TEST] normal cyan text", False, 1),
+                    ("[TEST] bold white emphasis", True, 2),
+                    ("[TEST] normal gray, longer line to check wrapping behavior in the display box", False, 0),
+                ]
+                # Streaming demo (style bit3): ONE logical message
+                # delivered as several continuation frames — the way a
+                # bot transcript would grow word by word. The app appends
+                # each chunk to the last log entry.
+                chunks = ["[STREAM] this line grows", " word by",
+                          " word via", " continuation frames."]
+                i = 0
+                while not text_stop.is_set():
+                    if i % 3 == 2:
+                        for j, chunk in enumerate(chunks):
+                            if text_stop.is_set():
+                                break
+                            self._send_text(chunk, bold=(j == 0),
+                                            color_idx=1, append=(j > 0))
+                            text_stop.wait(0.35)
+                    else:
+                        text, bold, color = msgs[i % len(msgs)]
+                        self._send_text(text, bold=bold, color_idx=color)
+                    i += 1
+                    text_stop.wait(3.0)
+            t = threading.Thread(target=_text_loop, daemon=True)
+            t.start()
         try:
             while True:
                 try:
@@ -457,6 +510,7 @@ class Client(threading.Thread):
         except (ConnectionError, OSError) as e:
             log(f"{self.tag()} client gone: {e}")
         finally:
+            text_stop.set()
             if self.bridge is not None:
                 # End the agent session before the socket goes away (its
                 # writer shares the socket); the bot side saves the
@@ -507,6 +561,10 @@ def main() -> None:
                              "RTVI WebSocket and play the bot's speech back "
                              "(default URL: " + DEFAULT_PIPECAT_URL +
                              " — a pipecat dev-runner bot's /ws route)")
+    parser.add_argument("--text-test", action="store_true",
+                        help="send test TEXT messages (plus a streaming "
+                             "demo) to the app every few seconds (for "
+                             "verifying the text display)")
     args = parser.parse_args()
 
     if args.pipecat and not pipecat_bridge.AVAILABLE:
@@ -548,7 +606,7 @@ def main() -> None:
                 continue
             log(f"client connected: {addr[0]}:{addr[1]}")
             Client(sock, addr, key, save_dir, args.echo,
-                   args.pipecat).start()
+                   args.pipecat, text_test=args.text_test).start()
     except KeyboardInterrupt:
         print("\nshutting down", flush=True)
     finally:

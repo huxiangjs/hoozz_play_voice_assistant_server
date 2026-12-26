@@ -22,6 +22,7 @@ pip install -r requirements.txt
 
 python server.py [--config config.json] [--port 8888] [--host 0.0.0.0]
                  [--save recordings] [--echo] [--pipecat [URL]]
+                 [--text-test]
 ```
 
 - `--config JSON` — a JSON file holding the shared 16-character key
@@ -44,6 +45,10 @@ python server.py [--config config.json] [--port 8888] [--host 0.0.0.0]
   WebSocket (default `ws://localhost:7860/ws`) and play the bot's
   speech back: a live voice conversation. See
   [Pipecat agent](#pipecat-agent---pipecat).
+- `--text-test` — send test TEXT messages to the app every few seconds
+  (plus a streaming demo: one message delivered as continuation
+  frames), to verify the app's text display end-to-end without a bot.
+  Off by default.
 
 ## Pipecat agent (`--pipecat`)
 
@@ -131,13 +136,25 @@ other).
 | type | name | meaning                                          |
 |------|------|--------------------------------------------------|
 | 0x01 | PCM  | mono 16-bit LE PCM at the negotiated sample rate (up: mic audio; down: audio for the app to play) |
-| 0x02 | TEXT | UTF-8 text (reserved — not used yet)             |
+| 0x02 | TEXT | UTF-8 text message, server → app — shown in the app's text box above the HUD (format below) |
 
 PCM payloads are at most **1018 bytes** (509 s16le samples — kept even
 so sample boundaries stay aligned across packets); the server
 truncates any odd payload back to whole samples. The app re-chunks the
 mic stream into these payloads; the VAD (F mode + the VAD setting on)
 gates the stream so only speech passes.
+
+TEXT payloads carry one message per frame, at most **1018 bytes**
+(1024 − 4 header − 1 type − 1 style byte): a **style byte** followed by
+the UTF-8 text (the rest of the frame is zero-padded; the app strips
+trailing NULs before decoding). Style byte: bit0 = bold; bits1–2 =
+color index (0 = light gray, 1 = cyan, 2 = white); bit3 = **append** —
+the text continues the previous message instead of starting a new one
+(streaming: send a message as several continuation frames and the app
+grows a single log entry; the entry keeps the style of its **first**
+frame); bits4–7 are reserved. The direction is server → app: the app
+shows the messages in a text box above the HUD (max 50 entries,
+auto-scroll to the newest).
 
 **Server behavior** (the recording state machine):
 
