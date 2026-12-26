@@ -47,10 +47,12 @@ Threads (one set per app client):
                            bot's rate; bot-interrupted clears the
                            buffer. The text messages are forwarded to
                            the app as DATA TEXT packets: the user's
-                           words in white, the bot's replies in cyan —
-                           one entry per reply, grown sentence
-                           by sentence with continuation frames —
-                           tool names and errors in light gray.
+                           words in white (one entry per turn, grown
+                           by its speech segments), the bot's replies
+                           in cyan (one entry per reply, grown
+                           sentence by sentence with continuation
+                           frames), tool names and errors in light
+                           gray.
     writer                 drains the buffer into DATA PCM packets on
                            the app's socket, resampling each chunk to
                            the CURRENT negotiated rate at send time;
@@ -205,6 +207,13 @@ class PipecatBridge(threading.Thread):
         # new one. Closed by the user's next turn, a new reply, or an
         # interruption.
         self._assistant_open = False
+        # Whether the current user turn's display entry is open: the
+        # next speech segment of the same turn continues it (append)
+        # instead of starting a new one — the STT transcribes each VAD
+        # segment separately, so one turn's words arrive as several
+        # user-input messages. Closed by the bot's reply starting or an
+        # interruption (both come after every segment is transcribed).
+        self._user_open = False
         self._msg_id = 0
 
     # --- app-side API (client thread) ---------------------------------
@@ -382,16 +391,20 @@ class PipecatBridge(threading.Thread):
                 self._queue_bot_audio(message.get("data") or {})
             elif msg_type == "bot-interrupted":
                 self._drop_buffered("interrupted")
-                # The reply was cut off: its display entry is over.
+                # The reply was cut off: its display entry is over,
+                # and the user's new speech opens a fresh one.
                 self._assistant_open = False
+                self._user_open = False
             elif msg_type == "user-input":
                 self._handle_user_input(message.get("data") or {})
             elif msg_type == "bot-output":
                 self._handle_bot_output(message.get("data") or {})
             elif msg_type == "bot-llm-started":
-                # A new bot reply begins: the previous reply's display
-                # entry (if any) is closed.
+                # A new bot reply begins: the user's turn is over (their
+                # display entry closes) and the previous reply's entry
+                # (if any) closes too.
                 self._assistant_open = False
+                self._user_open = False
             elif msg_type == "llm-function-call-in-progress":
                 self._handle_function_call(message.get("data") or {})
             elif msg_type == "error":
@@ -464,15 +477,20 @@ class PipecatBridge(threading.Thread):
         self._assistant_open = color_idx == STYLE_ASSISTANT
 
     def _handle_user_input(self, data) -> None:
-        """The user's words (white): the final transcription of their
-        speech. Interim updates and backchannels stay out. The user's
-        turn also closes the previous reply's display entry."""
+        """The user's words (white): one display entry per turn, grown
+        by the turn's speech segments — the STT transcribes each VAD
+        segment separately, so the first segment opens the entry and
+        the later ones continue it (append). Interim updates and
+        backchannels stay out. The user's words also close the
+        previous reply's display entry."""
         if data.get("input_type") != "transcription" or not data.get("final"):
             return
         self._assistant_open = False
         text = (data.get("text") or "").strip()
         if text:
-            self._send_app_text(text, bold=False, color_idx=STYLE_USER)
+            self._send_app_text(text, bold=False, color_idx=STYLE_USER,
+                                append=self._user_open)
+            self._user_open = True
 
     def _handle_bot_output(self, data) -> None:
         """The bot's words (cyan): one display entry per reply,
